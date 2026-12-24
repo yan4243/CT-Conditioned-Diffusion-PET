@@ -1,0 +1,1 @@
+PETCT_demo02/pet.dcm,PETCT_demo02/ct.dcm,212

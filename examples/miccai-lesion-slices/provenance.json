@@ -1,0 +1,81 @@
+{
+  "source_collection": "FDG-PET-CT-Lesions, Version 2 (Images - Defaced)",
+  "source_doi": "10.7937/gkr0-xv29",
+  "dicom_source_license": "CC BY 4.0",
+  "miccai_figure": "Lesion-level quantitative comparison",
+  "miccai_figure_pdf_sha256": "5f215f767dd178cf8894691552929e34b887df0bcb0f7d0dca9f8c1c8ca0acbf",
+  "examples": [
+    {
+      "example_id": "PETCT_demo01",
+      "public_source_case": "PETCT_9837205b34",
+      "paper_slice_index": 203,
+      "archived_slice_key": "2661",
+      "rendered_figure_match": {
+        "figure_row": 1,
+        "ours_rgb_correlation": 0.9865265446036136,
+        "gt_rgb_correlation": 0.9852638657930161
+      },
+      "input_comparison": {
+        "pet_normalized_max_abs": 1.65458941192337e-05,
+        "pet_normalized_rmse": 1.7463530094224279e-06,
+        "pet_max_abs_bq_per_ml": 0.3835420019131561,
+        "aligned_ct_normalized_max_abs": 7.592141628265381e-06,
+        "aligned_ct_normalized_rmse": 1.3176673974157893e-07
+      },
+      "pet": {
+        "file": "dicom/PETCT_demo01/pet.dcm",
+        "sha256": "d632b662e337141e089d62e85868a5e738c9a339ee100081472fb4dad083cb5b",
+        "public_dicom_url": "https://idc-open-data.s3.amazonaws.com/2ae1c568-0ed9-4d12-90a4-66de9d9f17ce/ee35a6e2-3efa-4a78-a767-d2a94536daa5.dcm",
+        "public_sop_instance_uid": "1.3.6.1.4.1.14519.5.2.1.118252927456610467030267612362618737511",
+        "source_instance_number": 204
+      },
+      "ct": {
+        "file": "dicom/PETCT_demo01/ct.dcm",
+        "sha256": "dc23290d42f85daf68cfa8c49eaf3166c08a4db8322d179aa47e449a6b2e143b",
+        "public_dicom_url": "https://idc-open-data.s3.amazonaws.com/b13f1205-7f97-48cf-a305-da8fab3e2d9e/88b62e80-eb26-4838-8154-9d3154d1c435.dcm",
+        "public_sop_instance_uid": "1.3.6.1.4.1.14519.5.2.1.118901883239280174817086018130183751558",
+        "source_instance_number": 147
+      },
+      "archived_prediction": {
+        "file": "reference/PETCT_demo01.npz",
+        "sha256": "385a9649abc55daa2571f3d041940a1f317d4eca3c37f53e9c78a1a25f39cb75"
+      }
+    },
+    {
+      "example_id": "PETCT_demo02",
+      "public_source_case": "PETCT_e04b7fa860",
+      "paper_slice_index": 211,
+      "archived_slice_key": "212",
+      "rendered_figure_match": {
+        "figure_row": 2,
+        "ours_rgb_correlation": 0.9901809133239685,
+        "gt_rgb_correlation": 0.9902298252987397
+      },
+      "input_comparison": {
+        "pet_normalized_max_abs": 1.0041007309759481e-05,
+        "pet_normalized_rmse": 6.966475738072659e-07,
+        "pet_max_abs_bq_per_ml": 0.2328076488138322,
+        "aligned_ct_normalized_max_abs": 1.9371509552001953e-05,
+        "aligned_ct_normalized_rmse": 1.9303726617181383e-07
+      },
+      "pet": {
+        "file": "dicom/PETCT_demo02/pet.dcm",
+        "sha256": "92f528cc486ccb81d782860493c2a1bc58dd0055d6507518e7ca56fafc708927",
+        "public_dicom_url": "https://idc-open-data.s3.amazonaws.com/a0edef69-2789-4358-98bc-eeb9ed609d98/f4b28526-baa7-479c-bdcc-f51175289fd5.dcm",
+        "public_sop_instance_uid": "1.3.6.1.4.1.14519.5.2.1.122250546656185844258702054290752274184",
+        "source_instance_number": 212
+      },
+      "ct": {
+        "file": "dicom/PETCT_demo02/ct.dcm",
+        "sha256": "2314b768ec59f0a177509652d9ae3d734b1a4c4f597e64a5cd1cc6af4315d1a2",
+        "public_dicom_url": "https://idc-open-data.s3.amazonaws.com/d7512bcb-6270-443c-af38-81c3a1b61355/67d13989-a86d-4625-8687-a17625daf9f8.dcm",
+        "public_sop_instance_uid": "1.3.6.1.4.1.14519.5.2.1.95854612586400730103294682450230284489",
+        "source_instance_number": 138
+      },
+      "archived_prediction": {
+        "file": "reference/PETCT_demo02.npz",
+        "sha256": "c54e3b71c425b193a79006fa285985925f317d0d3db764062c4f908de6720c57"
+      }
+    }
+  ]
+}

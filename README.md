@@ -31,6 +31,9 @@ Inference with PPCR uses CUDA-enabled PyTorch and ASTRA Toolbox on an NVIDIA
 GPU. Check that both libraries see the GPU before running inference. See
 [the DICOM data and pairing format](DATASET.md) to prepare input manifests.
 
+[Two verified paper slices](examples/miccai-lesion-slices/) are available with
+runnable PET/CT inputs and the archived PET-CDM predictions.
+
 ## Inference
 
 From the repository root, set the DICOM root and manifest directory and run
