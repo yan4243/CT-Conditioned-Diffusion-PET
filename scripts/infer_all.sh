@@ -5,10 +5,10 @@ CHECKPOINT="${1:?Usage: scripts/infer_all.sh CHECKPOINT [OUTPUT_DIR] [GPU]}"
 OUTPUT_DIR="${2:-outputs}"
 GPU="${3:-0}"
 TRAIN_CONFIG="${TRAIN_CONFIG:-configs/train.yaml}"
+: "${PET_DATA_ROOT:?Set PET_DATA_ROOT to the directory containing the PET/CT DICOM files}"
+: "${PET_LIST_PATH:?Set PET_LIST_PATH to the paired manifest directory}"
 
-run_case() {
-  local name="$1" fwhm="$2" angular="$3" radial="$4" dose="$5" background="$6"
-
+for setting in 8mm 12mm; do
   python infer.py \
     --config "${TRAIN_CONFIG}" \
     --checkpoint "${CHECKPOINT}" \
@@ -16,18 +16,11 @@ run_case() {
     --cond ct+lrpet \
     --sampler ddim \
     --ddim_steps 50 \
+    --seed 42 \
     --phase test \
     --gpu "${GPU}" \
-    --out_dir "${OUTPUT_DIR}/${name}" \
-    --dc_enable \
-    --dc_fwhm_mm "${fwhm}" \
-    --dc_rebin_factor "${angular}" \
-    --dc_rebin_radial_factor "${radial}" \
-    --dc_dose_alpha "${dose}" \
-    --dc_background_beta "${background}" \
+    --out_dir "${OUTPUT_DIR}/${setting}" \
+    --out_dir_name "" \
+    --dc_config "configs/infer_${setting}.yaml" \
     --unit case
-}
-
-run_case "6mm" 4.5 2 1 0.10 0.05
-run_case "8mm" 6.0 2 2 0.10 0.05
-run_case "12mm" 8.0 3 2 0.05 0.10
+done

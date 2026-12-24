@@ -52,10 +52,18 @@ def calculate_ssim(img1, img2, data_range=1.0):
     
     ssim_values = []
     for i in range(img1_np.shape[0]):
-        # Convert to [H, W, C] format for skimage
-        im1 = np.transpose(img1_np[i], (1, 2, 0))
-        im2 = np.transpose(img2_np[i], (1, 2, 0))
-        ssim_val = ssim(im1, im2, data_range=data_range, channel_axis=2)
+        # For single channel images (C=1), use 2D arrays directly
+        # This is more accurate than using channel_axis for grayscale images
+        if img1_np.shape[1] == 1:
+            # Single channel: use 2D [H, W]
+            im1 = img1_np[i, 0]  # [H, W]
+            im2 = img2_np[i, 0]  # [H, W]
+            ssim_val = ssim(im1, im2, data_range=data_range)
+        else:
+            # Multi-channel: convert to [H, W, C] format for skimage
+            im1 = np.transpose(img1_np[i], (1, 2, 0))
+            im2 = np.transpose(img2_np[i], (1, 2, 0))
+            ssim_val = ssim(im1, im2, data_range=data_range, channel_axis=2)
         ssim_values.append(ssim_val)
     
     return np.mean(ssim_values)

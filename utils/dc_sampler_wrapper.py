@@ -156,6 +156,17 @@ class DCSamplerWrapper:
         self.dc_enabled = dc_config.get('enable', True)
         self.loss_type = dc_config.get('loss_type', 'l2')
         self.num_inner_steps = dc_config.get('num_inner_steps', 1)
+        # Inner-step schedule: ramp up DC effort in later DDIM steps
+        # When the denoised estimate x0_pred becomes cleaner, spend more
+        # iterations refining data consistency (especially useful with PSF).
+        #   'constant': num_inner_steps at every DDIM step (default)
+        #   'linear_ramp': linearly increase from inner_steps_min to num_inner_steps
+        #   'cosine_ramp': cosine increase (slow start, fast finish)
+        #   'step_function': inner_steps_min until ramp_start, then num_inner_steps
+        self.inner_steps_schedule = dc_config.get('inner_steps_schedule', 'constant')
+        self.inner_steps_min = dc_config.get('inner_steps_min', 1)
+        # Fraction of DDIM steps after which ramp begins (for step_function)
+        self.inner_steps_ramp_start = dc_config.get('inner_steps_ramp_start', 0.5)
         # Route 1 default: DC operates on x0_pred only (not noisy x_t)
         self.apply_on = dc_config.get('apply_on', 'x0_pred')
         self.start_step = dc_config.get('start_step', 0) or 0
@@ -201,6 +212,43 @@ class DCSamplerWrapper:
             self.step_size_start = dc_config.get('step_size_start', 0.1)
             self.step_size_end = dc_config.get('step_size_end', 0.01)
             self.step_size = self.step_size_start
+
+        # ================================================================
+        # DC optimizer: controls the inner-loop update rule
+        #   'gd'           : plain gradient descent (default, original)
+        #   'adam'          : Adam per-element adaptive LR
+        #   'nesterov'      : Nesterov accelerated gradient
+        #   'spectral_gd'   : GD with Wiener spectral preconditioning
+        #   'spectral_adam' : Adam + Wiener spectral preconditioning
+        # ================================================================
+        self.dc_optimizer = dc_config.get('dc_optimizer', 'gd')
+        # Adam hyper-parameters (inner loop, reset each DDIM step)
+        self.adam_beta1 = dc_config.get('adam_beta1', 0.9)
+        self.adam_beta2 = dc_config.get('adam_beta2', 0.999)
+        self.adam_eps = dc_config.get('adam_eps', 1e-8)
+        # Nesterov momentum coefficient
+        self.nesterov_mu = dc_config.get('nesterov_mu', 0.9)
+        # Wiener regularisation for spectral preconditioning
+        self.wiener_lambda = dc_config.get('wiener_lambda', 0.01)
+
+        # Warm-start: reuse previous DDIM step's DC result as init
+        self.dc_warmstart = dc_config.get('dc_warmstart', False)
+        self.dc_warmstart_alpha = dc_config.get('dc_warmstart_alpha', 0.3)
+        self._prev_dc_result_physical = None  # cache
+
+        # ================================================================
+        # Coarse-to-fine PSF scheduling
+        #   'constant'       : always use PSF in DC (default, matches simulation)
+        #   'coarse_to_fine'  : no-PSF for first psf_switch_frac of DDIM steps,
+        #                       then full PSF. This exploits the fact that early
+        #                       x0_pred is too noisy for fine PSF corrections;
+        #                       no-PSF DC is well-conditioned and converges fast
+        #                       on large-scale structure. PSF is added later to
+        #                       ensure physics consistency in clean regime.
+        # ================================================================
+        self.dc_psf_schedule = dc_config.get('dc_psf_schedule', 'constant')
+        # Fraction of DDIM steps to use no-PSF before switching to PSF
+        self.dc_psf_switch_frac = dc_config.get('dc_psf_switch_frac', 0.7)
         
         # Storage for saving intermediate results
         self.save_intermediates = dc_config.get('save_intermediates', False)
@@ -249,6 +297,52 @@ class DCSamplerWrapper:
         else:
             warnings.warn(f"Unknown step_size_schedule: {self.step_size_schedule}, using constant")
             return self.step_size
+
+    def _get_num_inner_steps(self, step_idx: int, total_steps: int) -> int:
+        """
+        Compute number of DC inner steps for the current DDIM step.
+
+        In diffusion sampling, early steps (step_idx=0) denoise from heavy
+        noise — the x0_pred is rough and DC can only do coarse corrections.
+        Later steps (step_idx→total_steps) produce cleaner x0_pred where DC
+        can effectively refine fine details.  Ramping inner steps lets PSF-based
+        DC converge in the steps where it matters most.
+
+        Args:
+            step_idx: Current DDIM step (0 = noisiest, total_steps-1 = cleanest)
+            total_steps: Total number of DDIM steps
+
+        Returns:
+            Number of inner DC steps for this DDIM step.
+        """
+        if self.inner_steps_schedule == 'constant':
+            return self.num_inner_steps
+
+        lo = self.inner_steps_min
+        hi = self.num_inner_steps
+        progress = step_idx / max(total_steps - 1, 1)  # 0 → 1
+
+        if self.inner_steps_schedule == 'linear_ramp':
+            # Linearly increase from lo to hi
+            n = lo + (hi - lo) * progress
+
+        elif self.inner_steps_schedule == 'cosine_ramp':
+            # Slow start, fast ramp at the end
+            # 0.5*(1 - cos(pi*progress)) goes 0→1
+            n = lo + (hi - lo) * 0.5 * (1 - np.cos(np.pi * progress))
+
+        elif self.inner_steps_schedule == 'step_function':
+            # Jump from lo to hi at ramp_start fraction
+            n = hi if progress >= self.inner_steps_ramp_start else lo
+
+        else:
+            warnings.warn(
+                f"Unknown inner_steps_schedule '{self.inner_steps_schedule}', "
+                f"using constant={self.num_inner_steps}"
+            )
+            return self.num_inner_steps
+
+        return max(1, int(round(n)))
     
     def _model_to_physical(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -399,27 +493,73 @@ class DCSamplerWrapper:
         x_clamped = torch.clamp(x, 0, 1)  # nonneg projection on denoised estimate
         x_physical = self._model_to_physical(x_clamped)
         
-        # Apply multiple inner DC steps if configured
-        for inner_idx in range(self.num_inner_steps):
+        # =====================================================================
+        # Warm-start: blend previous DC result for better initialisation
+        # =====================================================================
+        if self.dc_warmstart and self._prev_dc_result_physical is not None:
+            prev = self._prev_dc_result_physical
+            if prev.shape == x_physical.shape:
+                ws_alpha = self.dc_warmstart_alpha
+                x_physical = (1 - ws_alpha) * x_physical + ws_alpha * prev
+
+        # =====================================================================
+        # Coarse-to-fine PSF: decide whether to use PSF at this DDIM step
+        # =====================================================================
+        progress = step_idx / max(total_steps - 1, 1)
+        if self.dc_psf_schedule == 'coarse_to_fine':
+            use_psf_this_step = (progress >= self.dc_psf_switch_frac)
+        else:
+            use_psf_this_step = True  # always use PSF (original behaviour)
+
+        # Apply multiple inner DC steps (possibly scheduled)
+        n_inner = self._get_num_inner_steps(step_idx, total_steps)
+
+        # Initialise per-DDIM-step optimizer state (reset every DDIM step)
+        opt = self.dc_optimizer
+        if opt in ('adam', 'spectral_adam'):
+            adam_m = torch.zeros_like(x_physical)
+            adam_v = torch.zeros_like(x_physical)
+        elif opt == 'nesterov':
+            velocity = torch.zeros_like(x_physical)
+
+        for inner_idx in range(n_inner):
             # =====================================================================
             # Step 2: Compute DC gradient in physical space (Route 1)
             # Forward model handles PSF + projection + rebinning + background.
             # Input is the full HR image — no lowres hack.
+            # Coarse-to-fine: apply_psf controlled by schedule.
             # =====================================================================
+            # Nesterov look-ahead
+            if opt == 'nesterov':
+                x_look = x_physical - self.nesterov_mu * velocity
+                x_look = torch.clamp(x_look, min=0.0)
+            else:
+                x_look = x_physical
+
             if PHYSICAL_FORWARD_MODEL_AVAILABLE and isinstance(self.forward_model, PhysicalPETForwardModel):
-                # Route 1 API: gradient through full H^T A^T chain
-                gradient = self.forward_model.dc_gradient_wrt_x_hr(
-                    x_physical, self.y_obs, loss_type=self.loss_type
-                )
+                # Spectral preconditioning variants
+                if opt in ('spectral_gd', 'spectral_adam'):
+                    gradient = self.forward_model.dc_gradient_spectral_preconditioned(
+                        x_look, self.y_obs, loss_type=self.loss_type,
+                        wiener_lambda=self.wiener_lambda,
+                        apply_psf=use_psf_this_step,
+                    )
+                else:
+                    # Route 1 API: gradient with PSF control
+                    gradient = self.forward_model.dc_gradient(
+                        x_look, self.y_obs, loss_type=self.loss_type,
+                        apply_psf=use_psf_this_step, add_background=True,
+                    )
             else:
                 # Legacy API: pass meta parameter
                 gradient = self.forward_model.dc_gradient(
-                    x_physical, self.y_obs, self.meta, self.loss_type
+                    x_look, self.y_obs, self.meta, self.loss_type
                 )
             
             # Debug: print gradient and image statistics (only for first few steps)
             if step_idx <= 1 and inner_idx == 0:
-                print(f"\n[DC Route1] Step {step_idx}:")
+                psf_str = 'PSF' if use_psf_this_step else 'noPSF'
+                print(f"\n[DC Route1] Step {step_idx} (opt={opt}, {psf_str}):")
                 print(f"  x (model space): min={x.min().item():.4f}, max={x.max().item():.4f}, mean={x.mean().item():.4f}")
                 print(f"  x_physical: min={x_physical.min().item():.6f}, max={x_physical.max().item():.6f}, mean={x_physical.mean().item():.6f}")
                 print(f"  y_obs: min={self.y_obs.min().item():.4f}, max={self.y_obs.max().item():.4f}, mean={self.y_obs.mean().item():.4f}")
@@ -440,7 +580,6 @@ class DCSamplerWrapper:
             
             # =====================================================================
             # Step 3: Normalize gradient and update in physical space
-            # Use norm-based normalization (more robust than max-based)
             # =====================================================================
             grad_norm = torch.norm(gradient) + 1e-10
             image_norm = torch.norm(x_physical) + 0.1  # floor for stability
@@ -448,20 +587,37 @@ class DCSamplerWrapper:
             gradient_normalized = gradient * scale_factor
             
             if step_idx <= 5 and inner_idx == 0:
+                psf_str = 'PSF' if use_psf_this_step else 'noPSF'
+                print(f"  optimizer: {opt}, {psf_str}, n_inner: {n_inner}")
                 print(f"  grad_norm: {grad_norm.item():.6f}, image_norm: {image_norm.item():.6f}")
-                print(f"  scale_factor: {scale_factor.item():.6f}")
-                print(f"  gradient_normalized: norm={torch.norm(gradient_normalized).item():.6f}")
                 print(f"  step_size: {step_size:.6f}")
-                print(f"  max update: {(step_size * gradient_normalized.abs().max()).item():.6f}")
             
-            # Update in physical space
-            x_physical = x_physical - step_size * gradient_normalized
+            # ---- Apply optimizer-specific update rule ----
+            if opt in ('adam', 'spectral_adam'):
+                # Adam update (per-element adaptive LR)
+                t = inner_idx + 1
+                adam_m = self.adam_beta1 * adam_m + (1 - self.adam_beta1) * gradient_normalized
+                adam_v = self.adam_beta2 * adam_v + (1 - self.adam_beta2) * gradient_normalized ** 2
+                m_hat = adam_m / (1 - self.adam_beta1 ** t)
+                v_hat = adam_v / (1 - self.adam_beta2 ** t)
+                x_physical = x_physical - step_size * m_hat / (v_hat.sqrt() + self.adam_eps)
+            elif opt == 'nesterov':
+                # Nesterov accelerated gradient
+                velocity = self.nesterov_mu * velocity + step_size * gradient_normalized
+                x_physical = x_physical - velocity
+            else:
+                # Plain GD (or spectral_gd which already preconditioned the gradient)
+                x_physical = x_physical - step_size * gradient_normalized
             
             # Clamp to valid physical range (non-negative for PET)
             x_physical = torch.clamp(x_physical, min=0.0)
             
             if step_idx <= 5 and inner_idx == 0:
                 print(f"  x_physical after DC: min={x_physical.min().item():.6f}, max={x_physical.max().item():.6f}")
+
+        # Cache for warm-start
+        if self.dc_warmstart:
+            self._prev_dc_result_physical = x_physical.detach().clone()
         
         # =====================================================================
         # Step 4: Convert back to model space

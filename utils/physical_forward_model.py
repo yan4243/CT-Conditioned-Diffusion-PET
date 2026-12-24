@@ -100,6 +100,9 @@ class PhysicalPETForwardModel(nn.Module):
         self.dose_alpha = meta.dose_alpha
         self.rebin_factor = meta.rebin_factor
         self.rebin_radial_factor = meta.rebin_radial_factor
+        self.rebin_reduce = getattr(meta, 'rebin_reduce', 'mean')
+        self.sum_scale_correction = bool(getattr(meta, 'sum_scale_correction', True))
+        self.rebin_scale_factor = float(getattr(meta, 'rebin_scale_factor', 1.0))
         self.background_beta = meta.background_beta
         self.num_angles = meta.num_angles
         self.num_angles_rebinned = meta.num_angles_rebinned
@@ -142,6 +145,8 @@ class PhysicalPETForwardModel(nn.Module):
         dose_alpha: float = DEFAULT_DOSE_ALPHA,
         rebin_factor: int = DEFAULT_REBIN_FACTOR,
         rebin_radial_factor: int = 1,
+        rebin_reduce: str = 'mean',
+        sum_scale_correction: bool = True,
         background_beta: float = DEFAULT_BACKGROUND_BETA,
         num_angles: int = DEFAULT_NUM_ANGLES,
         num_bins: Optional[int] = None,
@@ -162,6 +167,9 @@ class PhysicalPETForwardModel(nn.Module):
             dose_alpha: Dose scaling factor
             rebin_factor: Angular rebinning factor
             rebin_radial_factor: Radial rebinning factor
+            rebin_reduce: Reduction in rebin blocks, one of {'mean', 'sum'}
+            sum_scale_correction: If True and rebin_reduce='sum', apply scale
+                correction by total rebin gain.
             background_beta: Background fraction
             num_angles: Number of projection angles
             num_bins: Number of detector bins
@@ -176,6 +184,10 @@ class PhysicalPETForwardModel(nn.Module):
         
         spacing_mm = compute_spacing_mm(fov_mm, image_size)
         sigma_px = compute_sigma_px(fwhm_mm, spacing_mm) if fwhm_mm > 0 else 0.0
+
+        rebin_scale_factor = 1.0
+        if rebin_reduce == 'sum':
+            rebin_scale_factor = float(max(1, rebin_factor) * max(1, rebin_radial_factor))
         
         meta = PhysicalDegradationMeta(
             fov_mm=fov_mm,
@@ -194,7 +206,10 @@ class PhysicalPETForwardModel(nn.Module):
             num_angles_rebinned=max(1, num_angles // rebin_factor),
             num_bins=num_bins,
             num_bins_rebinned=max(1, num_bins // rebin_radial_factor),
-            scale_counts=scale_counts
+            scale_counts=scale_counts,
+            rebin_reduce=rebin_reduce,
+            sum_scale_correction=bool(sum_scale_correction),
+            rebin_scale_factor=rebin_scale_factor
         )
         
         return cls(meta, device)
@@ -206,6 +221,8 @@ class PhysicalPETForwardModel(nn.Module):
         dose_alpha: float = DEFAULT_DOSE_ALPHA,
         rebin_factor: int = DEFAULT_REBIN_FACTOR,
         rebin_radial_factor: int = 1,
+        rebin_reduce: str = 'mean',
+        sum_scale_correction: bool = True,
         background_beta: float = DEFAULT_BACKGROUND_BETA,
         device: Optional[Union[str, torch.device]] = None
     ) -> 'PhysicalPETForwardModel':
@@ -219,6 +236,9 @@ class PhysicalPETForwardModel(nn.Module):
             dose_alpha: Dose scaling for this forward model
             rebin_factor: Angular rebinning factor
             rebin_radial_factor: Radial rebinning factor
+            rebin_reduce: Reduction in rebin blocks, one of {'mean', 'sum'}
+            sum_scale_correction: If True and rebin_reduce='sum', apply scale
+                correction by total rebin gain.
             background_beta: Background fraction
             device: Target device (uses simulator's device if None)
         
@@ -235,6 +255,8 @@ class PhysicalPETForwardModel(nn.Module):
             dose_alpha=dose_alpha,
             rebin_factor=rebin_factor,
             rebin_radial_factor=rebin_radial_factor,
+            rebin_reduce=rebin_reduce,
+            sum_scale_correction=sum_scale_correction,
             background_beta=background_beta,
             num_angles=simulator.num_angles,
             num_bins=simulator.num_bins,
@@ -259,8 +281,8 @@ class PhysicalPETForwardModel(nn.Module):
         Applies the complete forward model:
         1. PSF blurring (if apply_psf and fwhm_mm > 0)
         2. Radon transform
-        3. Angular rebinning (if apply_rebin and rebin_factor > 1)
-        4. Radial rebinning (if apply_rebin and rebin_radial_factor > 1)
+        3. Angular rebinning via adjacent-view averaging (simulator-matched)
+        4. Radial rebinning via avg-pool over detector bins (simulator-matched)
         5. Add background (if add_background and background_beta > 0)
         
         Args:
@@ -282,16 +304,20 @@ class PhysicalPETForwardModel(nn.Module):
         elif x.dim() == 3:
             x = x.unsqueeze(1)
         
-        batch_size = x.shape[0]
-        
         # Step 1: Apply PSF
         if apply_psf and self.psf_kernel is not None:
             x = F.conv2d(x, self.psf_kernel.to(x.dtype), padding=self.psf_padding)
         
-        # Steps 2-4: Forward project with rebinning
-        sinogram = self._projector.forward_project(
-            x, apply_psf=False, apply_rebin=apply_rebin
-        )
+        # Step 2: Forward project on FULL acquisition geometry
+        # (same as simulator before explicit rebin)
+        sinogram = self._projector.forward_project(x, apply_psf=False, apply_rebin=False)
+
+        # Steps 3-4: Explicit rebin operators (must match simulator)
+        if apply_rebin:
+            if self.rebin_factor > 1:
+                sinogram = self._angular_rebin(sinogram, self.rebin_factor, reduce=self.rebin_reduce)
+            if self.rebin_radial_factor > 1:
+                sinogram = self._radial_rebin(sinogram, self.rebin_radial_factor, reduce=self.rebin_reduce)
         
         # Step 5: Add background
         if add_background and self.background_beta > 0:
@@ -299,10 +325,86 @@ class PhysicalPETForwardModel(nn.Module):
             background = self.background_beta * mean_signal
             sinogram = sinogram + background
         
+        # Optional scale correction (must match simulator output scale)
+        if (
+            self.rebin_reduce == 'sum'
+            and self.sum_scale_correction
+            and self.rebin_scale_factor > 1.0
+        ):
+            sinogram = sinogram / self.rebin_scale_factor
+
         if squeeze_batch:
             sinogram = sinogram.squeeze(0)
         
         return sinogram
+
+    def _angular_rebin(self, sinogram: torch.Tensor, factor: int, reduce: str = 'mean') -> torch.Tensor:
+        """Match simulator angular rebin: average adjacent views with truncation."""
+        if factor <= 1:
+            return sinogram
+
+        batch_size, num_angles, num_bins = sinogram.shape
+        num_angles_out = num_angles // factor
+        sinogram_truncated = sinogram[:, :num_angles_out * factor, :]
+        sinogram_reshaped = sinogram_truncated.view(batch_size, num_angles_out, factor, num_bins)
+        if reduce == 'sum':
+            return sinogram_reshaped.sum(dim=2)
+        return sinogram_reshaped.mean(dim=2)
+
+    def _radial_rebin(self, sinogram: torch.Tensor, factor: int, reduce: str = 'mean') -> torch.Tensor:
+        """Match simulator radial rebin over detector bins with truncation."""
+        if factor <= 1:
+            return sinogram
+
+        batch_size, num_angles, num_bins = sinogram.shape
+        num_bins_out = num_bins // factor
+        sinogram_truncated = sinogram[:, :, :num_bins_out * factor]
+        sinogram_reshaped = sinogram_truncated.view(batch_size, num_angles, num_bins_out, factor)
+        if reduce == 'sum':
+            return sinogram_reshaped.sum(dim=3)
+        return sinogram_reshaped.mean(dim=3)
+
+    def _adjoint_angular_rebin(
+        self,
+        sino_rebinned: torch.Tensor,
+        factor: int,
+        full_num_angles: int,
+    ) -> torch.Tensor:
+        """Adjoint of angular mean-rebin with simulator-style truncation."""
+        if factor <= 1:
+            return sino_rebinned
+
+        if self.rebin_reduce == 'sum':
+            expanded = torch.repeat_interleave(sino_rebinned, repeats=factor, dim=1)
+        else:
+            expanded = torch.repeat_interleave(sino_rebinned / factor, repeats=factor, dim=1)
+        if expanded.shape[1] < full_num_angles:
+            pad = full_num_angles - expanded.shape[1]
+            expanded = F.pad(expanded, (0, 0, 0, pad), mode='constant', value=0.0)
+        elif expanded.shape[1] > full_num_angles:
+            expanded = expanded[:, :full_num_angles, :]
+        return expanded
+
+    def _adjoint_radial_rebin(
+        self,
+        sino_rebinned: torch.Tensor,
+        factor: int,
+        full_num_bins: int,
+    ) -> torch.Tensor:
+        """Adjoint of radial avg-pool rebin with simulator-style truncation."""
+        if factor <= 1:
+            return sino_rebinned
+
+        if self.rebin_reduce == 'sum':
+            expanded = torch.repeat_interleave(sino_rebinned, repeats=factor, dim=2)
+        else:
+            expanded = torch.repeat_interleave(sino_rebinned / factor, repeats=factor, dim=2)
+        if expanded.shape[2] < full_num_bins:
+            pad = full_num_bins - expanded.shape[2]
+            expanded = F.pad(expanded, (0, pad, 0, 0), mode='constant', value=0.0)
+        elif expanded.shape[2] > full_num_bins:
+            expanded = expanded[:, :, :full_num_bins]
+        return expanded
     
     def adjoint(
         self,
@@ -316,8 +418,9 @@ class PhysicalPETForwardModel(nn.Module):
         1. Back projection
         2. PSF adjoint (PSF is self-adjoint for symmetric kernel)
         
-        Note: Rebinning adjoint is approximated by using the rebinned angles
-        in back projection, which is what the projector does.
+        Rebinning adjoint is implemented explicitly as the true adjoint of
+        the simulator's rebin operators (angular/radial mean-rebin), then
+        back-projected on full acquisition geometry.
         
         Args:
             y: Sinogram [B, num_angles, num_bins] or [num_angles, num_bins]
@@ -331,10 +434,23 @@ class PhysicalPETForwardModel(nn.Module):
             y = y.unsqueeze(0)
             squeeze_batch = True
         
-        # Back projection (uses rebinned angles if applicable)
-        image = self._projector.back_project(
-            y, filtered=False, target_size=self.image_size
-        )
+        # Explicit adjoint of rebin operators before full-geometry backprojection
+        y_full = y
+
+        # Adjoint of global scale correction in forward operator
+        if (
+            self.rebin_reduce == 'sum'
+            and self.sum_scale_correction
+            and self.rebin_scale_factor > 1.0
+        ):
+            y_full = y_full / self.rebin_scale_factor
+
+        if self.rebin_radial_factor > 1 and y_full.shape[2] != self.num_bins:
+            y_full = self._adjoint_radial_rebin(y_full, self.rebin_radial_factor, self.num_bins)
+        if self.rebin_factor > 1 and y_full.shape[1] != self.num_angles:
+            y_full = self._adjoint_angular_rebin(y_full, self.rebin_factor, self.num_angles)
+
+        image = self._projector.back_project(y_full, filtered=False, target_size=self.image_size)
         
         # Apply PSF adjoint (Gaussian PSF is self-adjoint)
         if apply_psf_adjoint and self.psf_kernel is not None:
@@ -618,6 +734,237 @@ class PhysicalPETForwardModel(nn.Module):
         Equivalent to dc_gradient_wrt_x_hr(x_hr, y_obs, loss_type='poisson').
         """
         return self.dc_gradient_wrt_x_hr(x_hr, y_obs, loss_type='poisson', eps=eps)
+
+    # =========================================================================
+    # Preconditioned Gradient and CG Solver
+    # =========================================================================
+
+    def dc_gradient_preconditioned(
+        self,
+        x: torch.Tensor,
+        y_obs: torch.Tensor,
+        loss_type: str = 'l2',
+        eps: float = 1e-8,
+        apply_psf: bool = True,
+        add_background: bool = True,
+    ) -> torch.Tensor:
+        """
+        Preconditioned DC gradient using diagonal sensitivity preconditioner.
+
+        Standard gradient:   g = A^T(Ax - y)
+        Preconditioned:      g_pc = g / S    where S = A^T(1) (sensitivity)
+
+        The sensitivity image normalises for non-uniform detector coverage
+        and PSF spread, effectively equalising the step size across the
+        image so that both high- and low-frequency components converge at
+        a similar rate.
+
+        Args:
+            x, y_obs, loss_type, eps, apply_psf, add_background:
+                Same as dc_gradient().
+
+        Returns:
+            Preconditioned gradient (same shape as x).
+        """
+        grad = self.dc_gradient(
+            x, y_obs, loss_type=loss_type, eps=eps,
+            apply_psf=apply_psf, add_background=add_background,
+        )
+
+        sens = self.compute_sensitivity()  # [H, W], cached
+        # Broadcast sensitivity to match grad shape
+        s = sens
+        while s.dim() < grad.dim():
+            s = s.unsqueeze(0)
+        # Diagonal preconditioning: divide by sensitivity (+ eps for stability)
+        grad_pc = grad / (s + eps)
+        return grad_pc
+
+    def dc_cg_step(
+        self,
+        x: torch.Tensor,
+        y_obs: torch.Tensor,
+        num_cg_iters: int = 10,
+        loss_type: str = 'l2',
+        eps: float = 1e-8,
+        apply_psf: bool = True,
+        add_background: bool = True,
+        cg_lambda: float = 0.01,
+    ) -> torch.Tensor:
+        """
+        One CG-based DC update: solve  (A^T A + lambda I) dx = A^T(y - Ax)
+        and return  x_new = x + dx.
+
+        Using Conjugate Gradient avoids the slow convergence of steepest
+        descent when the forward operator has large condition number
+        (e.g. when PSF is included).
+
+        Args:
+            x: Current image estimate (any shape accepted by forward()).
+            y_obs: Observed sinogram.
+            num_cg_iters: CG iterations (10-30 is usually enough).
+            loss_type: Only 'l2' supported for CG (Poisson would need
+                       different Hessian).
+            eps: Numerical stability.
+            apply_psf: Whether PSF is part of the forward model.
+            add_background: Whether to include background term.
+            cg_lambda: Tikhonov regularisation weight (keeps CG stable
+                       and acts as a very mild prior). 0 = no reg.
+
+        Returns:
+            Updated image estimate (same shape as x).
+        """
+        if loss_type != 'l2':
+            # Fallback: for non-L2.  CG needs a linear normal equation.
+            return x - 0.1 * self.dc_gradient(
+                x, y_obs, loss_type=loss_type, eps=eps,
+                apply_psf=apply_psf, add_background=add_background,
+            )
+
+        orig_shape = x.shape
+        x_3d = self._ensure_3d(x)
+        y_obs_3d = self._ensure_3d_sinogram(y_obs)
+
+        # Right-hand side:  b = A^T(y_obs - A(x))   (negative gradient)
+        Ax = self.forward(x_3d, apply_psf=apply_psf, add_background=add_background)
+        residual_sino = y_obs_3d - Ax
+        b = self.adjoint(residual_sino, apply_psf_adjoint=apply_psf)
+        # b has shape [B, H, W]
+
+        # ------ CG to solve  (A^T A + lambda I) dx = b ------
+        def _A_normal(v):
+            """Apply normal operator (A^T A + lambda I) to v."""
+            Av = self.forward(v, apply_psf=apply_psf,
+                              apply_rebin=True, add_background=False)
+            ATAv = self.adjoint(Av, apply_psf_adjoint=apply_psf)
+            if cg_lambda > 0:
+                ATAv = ATAv + cg_lambda * v
+            return ATAv
+
+        # Initialise: dx = 0, r = b, p = b
+        dx = torch.zeros_like(b)
+        r = b.clone()
+        p = r.clone()
+        rTr = (r * r).sum()
+
+        for _ in range(num_cg_iters):
+            Ap = _A_normal(p)
+            pAp = (p * Ap).sum() + 1e-12
+            alpha = rTr / pAp
+            dx = dx + alpha * p
+            r = r - alpha * Ap
+            rTr_new = (r * r).sum()
+            if rTr_new.sqrt() < 1e-10:
+                break
+            beta = rTr_new / (rTr + 1e-12)
+            p = r + beta * p
+            rTr = rTr_new
+
+        # Restore original shape
+        x_updated_3d = x_3d + dx
+        x_updated = self._restore_shape(x_updated_3d, orig_shape)
+        return x_updated
+
+    # =========================================================================
+    # Advanced DC Optimizers
+    # =========================================================================
+
+    def get_psf_otf(self, image_size: int = 256) -> torch.Tensor:
+        """
+        Get the Optical Transfer Function (frequency-domain PSF).
+
+        Returns H(f) = FFT2(h), zero-padded/centred to *image_size*.
+        Cached after first call for repeated use.
+
+        Returns:
+            OTF complex tensor [image_size, image_size//2+1] (rfft2 format)
+        """
+        if hasattr(self, '_otf_cache') and self._otf_cache is not None:
+            return self._otf_cache
+
+        if self.psf_kernel is None:
+            # No PSF → OTF = 1 everywhere
+            otf = torch.ones(
+                image_size, image_size // 2 + 1,
+                dtype=torch.complex64, device=self.device
+            )
+        else:
+            # PSF kernel is [1, 1, kH, kW]
+            h = self.psf_kernel.squeeze()              # [kH, kW]
+            # Zero-pad to image_size × image_size and centre
+            pad_h = torch.zeros(image_size, image_size,
+                                device=self.device, dtype=h.dtype)
+            kH, kW = h.shape
+            cH, cW = kH // 2, kW // 2
+            # Place kernel so that centre is at (0, 0) for correct phase
+            pad_h[:kH, :kW] = h
+            # Roll so that the kernel centre sits at index (0,0)
+            pad_h = torch.roll(pad_h, shifts=(-cH, -cW), dims=(0, 1))
+            otf = torch.fft.rfft2(pad_h)
+
+        self._otf_cache = otf
+        return otf
+
+    def dc_gradient_spectral_preconditioned(
+        self,
+        x: torch.Tensor,
+        y_obs: torch.Tensor,
+        loss_type: str = 'l2',
+        eps: float = 1e-8,
+        wiener_lambda: float = 0.01,
+        apply_psf: bool = True,
+        add_background: bool = True,
+    ) -> torch.Tensor:
+        """
+        Spectral (Wiener) preconditioned DC gradient.
+
+        The standard gradient is  g = H A^T (AHx - y).
+        Because PSF H appears twice (forward + adjoint), high-frequency
+        components of the gradient are damped by |H(f)|^2.
+
+        Spectral preconditioning compensates by dividing in frequency domain:
+
+            g_pc = IFFT( FFT(g) / (|H(f)|^2 + λ) )
+
+        This is analogous to a Wiener deconvolution of the gradient itself.
+        The result has approximately uniform frequency response, allowing
+        high frequencies to converge at the same rate as low frequencies.
+
+        Args:
+            x, y_obs, loss_type, eps, apply_psf, add_background:
+                Same as dc_gradient().
+            wiener_lambda: Regularisation parameter.  Larger values are
+                more conservative (less high-freq boost).  0.01 is a
+                reasonable default for normalised data.
+
+        Returns:
+            Spectrally preconditioned gradient (same shape as x).
+        """
+        grad = self.dc_gradient(
+            x, y_obs, loss_type=loss_type, eps=eps,
+            apply_psf=apply_psf, add_background=add_background,
+        )
+
+        if self.psf_kernel is None or not apply_psf:
+            return grad  # No PSF → no spectral correction needed
+
+        # Work with 2D or batch of 2D
+        orig_shape = grad.shape
+        g2d = grad.view(-1, grad.shape[-2], grad.shape[-1])  # [B, H, W]
+
+        otf = self.get_psf_otf(g2d.shape[-1])  # [H, W//2+1], complex
+        # |H(f)|^2 — the power spectrum of the PSF
+        H2 = (otf.real ** 2 + otf.imag ** 2)  # [H, W//2+1]
+
+        # Wiener preconditioner: 1 / (|H|^2 + lambda)
+        wiener = 1.0 / (H2 + wiener_lambda)
+
+        # Apply in frequency domain
+        G = torch.fft.rfft2(g2d.float())
+        G_pc = G * wiener.unsqueeze(0)  # broadcast over batch
+        g_pc = torch.fft.irfft2(G_pc, s=g2d.shape[-2:])
+
+        return g_pc.view(orig_shape).to(grad.dtype)
 
     # =========================================================================
     # Sensitivity and Utility Methods

@@ -33,35 +33,35 @@ Channel Rules:
 
 Usage:
     # Concat model with CT only (DDIM)
-    python sample_ct2pet_conditional_2d.py \\
+    python infer.py \\
         --config configs/ct2pet_concat_2d.yaml \\
         --checkpoint checkpoints/ct2pet_concat_2d/checkpoint_best.pth \\
         --model_type concat --cond ct --sampler ddim \\
         --num_samples 8 --out_dir samples/ct2pet_concat_ct
 
     # Crossattn model with CT + LR PET (DDIM)
-    python sample_ct2pet_conditional_2d.py \\
+    python infer.py \\
         --config configs/ct2pet_crossattn_2d.yaml \\
         --checkpoint checkpoints/ct2pet_crossattn_2d/checkpoint_best.pth \\
         --model_type crossattn --cond ct+lrpet --lr_factor 4 --sampler ddim \\
         --num_samples 8 --out_dir samples/ct2pet_crossattn_ct_lrpet
 
     # ODE sampler with Heun solver (default)
-    python sample_ct2pet_conditional_2d.py \\
+    python infer.py \\
         --config configs/ct2pet_concat_2d.yaml \\
         --checkpoint checkpoints/ct2pet_concat_2d/checkpoint_best.pth \\
         --model_type concat --cond ct+lrpet --sampler ode --ode_solver heun --ode_steps 50 \\
         --out_dir samples/ct2pet_ode
 
     # ODE sampler with RK4 solver
-    python sample_ct2pet_conditional_2d.py \\
+    python infer.py \\
         --config configs/ct2pet_crossattn_2d.yaml \\
         --checkpoint checkpoints/ct2pet_crossattn_2d/checkpoint_best.pth \\
         --model_type crossattn --cond ct --sampler ode --ode_solver rk4 --ode_steps 100 \\
         --out_dir samples/ct2pet_ode_rk4
 
     # Debug mode
-    python sample_ct2pet_conditional_2d.py \\
+    python infer.py \\
         --config configs/ct2pet_concat_2d.yaml \\
         --checkpoint checkpoints/ct2pet_concat_2d/checkpoint_best.pth \\
         --model_type concat --cond ct+lrpet --sampler ode \\
@@ -69,7 +69,7 @@ Usage:
 
 USAGE_DC (Data Consistency Enhancement):
     # Enable DC with default settings (simulates y_obs from GT)
-    python sample_ct2pet_conditional_2d.py \\
+    python infer.py \\
         --config configs/ct2pet_crossattn_2d.yaml \\
         --checkpoint checkpoints/ct2pet_crossattn_2d/checkpoint_best.pth \\
         --model_type crossattn --cond ct --sampler ddim \\
@@ -77,7 +77,7 @@ USAGE_DC (Data Consistency Enhancement):
         --out_dir samples/ct2pet_with_dc
 
     # DC with Poisson NLL and custom settings
-    python sample_ct2pet_conditional_2d.py \\
+    python infer.py \\
         --config configs/ct2pet_crossattn_2d.yaml \\
         --checkpoint checkpoints/ct2pet_crossattn_2d/checkpoint_best.pth \\
         --model_type crossattn --cond ct --sampler ddim \\
@@ -209,6 +209,25 @@ def load_config(config_path):
     return config
 
 
+def resolve_dataset_paths(config, args):
+    """Resolve dataset paths with priority: CLI > ENV > Config."""
+    project_root = os.path.dirname(os.path.abspath(__file__))
+
+    cfg_data_path = config.get('data', {}).get('data_path')
+    cfg_list_path = config.get('data', {}).get('list_path')
+
+    resolved_data_path = args.data_path or os.environ.get('PET_DATA_ROOT') or cfg_data_path
+    resolved_list_path = args.list_path or os.environ.get('PET_LIST_PATH') or cfg_list_path
+
+    if resolved_list_path is not None and not os.path.isabs(resolved_list_path):
+        resolved_list_path = os.path.normpath(os.path.join(project_root, resolved_list_path))
+
+    config['data']['data_path'] = resolved_data_path
+    config['data']['list_path'] = resolved_list_path
+
+    return resolved_data_path, resolved_list_path
+
+
 def create_lr_pet(pet, lr_factor=4, mode='area', upsample_mode='bilinear'):
     """
     Create Low-Resolution PET from High-Resolution PET.
@@ -267,7 +286,7 @@ def load_checkpoint_weights(model, checkpoint_path, device):
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
     
     print(f"[Checkpoint] Loading from: {checkpoint_path}")
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     
     # Get state dict (prefer EMA weights if available)
     if 'ema_state_dict' in checkpoint and checkpoint['ema_state_dict'] is not None:
@@ -1283,6 +1302,13 @@ def main():
     # Output settings
     parser.add_argument('--out_dir', type=str, default='samples/ct2pet_conditional',
                         help='Output directory')
+    parser.add_argument('--out_dir_name', type=str, default=None,
+                        help='Explicit subdirectory name (skip auto-timestamp). '
+                             'Set to "" to write directly into --out_dir.')
+    parser.add_argument('--data_path', type=str, default=None,
+                        help='Override dataset root path (config.data.data_path)')
+    parser.add_argument('--list_path', type=str, default=None,
+                        help='Override split/list directory path (config.data.list_path)')
     parser.add_argument('--phase', type=str, choices=['train', 'val', 'test'], default='val',
                         help='Dataset phase to sample from')
     parser.add_argument('--unit', type=str, choices=['image', 'case'], default='image',
@@ -1305,6 +1331,10 @@ def main():
     # Priority: CLI > Config file > Hardcoded defaults (in dc_config builder)
     # All DC args default to None so config file values can take effect
     # =========================================================================
+    # DC config file (overrides main config's dc section)
+    parser.add_argument('--dc_config', type=str, default=None,
+                        help='Path to separate DC config YAML (e.g. configs/dc_6mm_scheduled.yaml). '
+                             'Overrides the dc section in --config.')
     # DC control
     parser.add_argument('--dc_enable', action='store_true',
                         help='Enable Data Consistency (DC) correction during sampling')
@@ -1345,6 +1375,11 @@ def main():
     
     # Load config
     config = load_config(args.config)
+
+    # Dataset path resolution: CLI > ENV > Config
+    resolved_data_path, resolved_list_path = resolve_dataset_paths(config, args)
+    print(f"[Data] Using data_path: {resolved_data_path}")
+    print(f"[Data] Using list_path: {resolved_list_path}")
     
     # Set random seed
     set_seed(args.seed)
@@ -1392,14 +1427,21 @@ def main():
     # Number of samples
     num_samples = 4 if args.debug else args.num_samples
     
-    # Create output directory with timestamp
-    # Include sampler info in directory name
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    if method == 'ode':
-        out_dir_name = f"{args.model_type}_{args.cond}_ode_{ode_solver}_{ode_steps}steps_{timestamp}"
+    # Create output directory
+    if args.out_dir_name is not None:
+        # Explicit name: use as-is ("" means write directly into --out_dir)
+        if args.out_dir_name == '':
+            out_dir = args.out_dir
+        else:
+            out_dir = os.path.join(args.out_dir, args.out_dir_name)
     else:
-        out_dir_name = f"{args.model_type}_{args.cond}_{method}_{timestamp}"
-    out_dir = os.path.join(args.out_dir, out_dir_name)
+        # Auto-generate timestamped subdirectory
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        if method == 'ode':
+            out_dir_name = f"{args.model_type}_{args.cond}_ode_{ode_solver}_{ode_steps}steps_{timestamp}"
+        else:
+            out_dir_name = f"{args.model_type}_{args.cond}_{method}_{timestamp}"
+        out_dir = os.path.join(args.out_dir, out_dir_name)
     os.makedirs(out_dir, exist_ok=True)
     
     print("=" * 70)
@@ -1468,7 +1510,7 @@ def main():
     # =========================================================================
     # Data Consistency (DC) Setup (Optional) - Using Physical PET Simulation
     # =========================================================================
-    dc_enabled = args.dc_enable or config.get('dc', {}).get('enable', False)
+    dc_enabled = args.dc_enable or args.dc_config is not None or config.get('dc', {}).get('enable', False)
     dc_wrapper = None
     dc_forward_model = None
     dc_config = None  # Will be set if DC is enabled
@@ -1485,6 +1527,16 @@ def main():
             return dc_cfg.get(cfg_key, default)
         
         dc_cfg = config.get('dc', {})
+        # If --dc_config is provided, load it and merge (dc_config YAML overrides main config dc section)
+        if args.dc_config is not None:
+            import yaml as _yaml
+            with open(args.dc_config, 'r') as _f:
+                _dc_yaml = _yaml.safe_load(_f)
+            # The YAML may have a top-level 'dc' key or be flat
+            if 'dc' in _dc_yaml:
+                _dc_yaml = _dc_yaml['dc']
+            dc_cfg.update(_dc_yaml)
+            print(f"[DC] Loaded DC config from: {args.dc_config}")
         dc_config = {
             # DC algorithm parameters
             'enable': True,  # Explicitly enable since we're in this block
@@ -1504,6 +1556,10 @@ def main():
             'rebin_factor': get_dc_param(args.dc_rebin_factor, 'rebin_factor', 1),
             'rebin_radial_factor': get_dc_param(args.dc_rebin_radial_factor, 'rebin_radial_factor', 1),
             'background_beta': get_dc_param(args.dc_background_beta, 'background_beta', 0.0),
+            'target_recon_spacing_mm': dc_cfg.get('target_recon_spacing_mm', 6.0),
+            'return_native_grid': dc_cfg.get('return_native_grid', False),
+            'rebin_reduce': dc_cfg.get('rebin_reduce', 'sum'),
+            'sum_scale_correction': dc_cfg.get('sum_scale_correction', True),
             # PET normalization parameters (must match read_data.py)
             'use_arcsinh_norm': True,
             'pet_max_mbqml': PET_MAX_MBQML,
@@ -1513,6 +1569,24 @@ def main():
             # Other DC parameters
             'clamp_min': dc_cfg.get('clamp_min', 0.0),
             'clamp_max': dc_cfg.get('clamp_max', None),
+            # --- Advanced DC optimization (from dc_6mm_scheduled.yaml) ---
+            # Inner step scheduling
+            'inner_steps_schedule': dc_cfg.get('inner_steps_schedule', 'constant'),
+            'inner_steps_min': dc_cfg.get('inner_steps_min', 1),
+            'inner_steps_ramp_start': dc_cfg.get('inner_steps_ramp_start', 0.5),
+            # Coarse-to-fine PSF scheduling
+            'dc_psf_schedule': dc_cfg.get('dc_psf_schedule', 'constant'),
+            'dc_psf_switch_frac': dc_cfg.get('dc_psf_switch_frac', 0.7),
+            # Optimizer
+            'dc_optimizer': dc_cfg.get('dc_optimizer', 'gd'),
+            'nesterov_mu': dc_cfg.get('nesterov_mu', 0.9),
+            'adam_beta1': dc_cfg.get('adam_beta1', 0.9),
+            'adam_beta2': dc_cfg.get('adam_beta2', 0.999),
+            'adam_eps': dc_cfg.get('adam_eps', 1e-8),
+            'wiener_lambda': dc_cfg.get('wiener_lambda', 0.01),
+            # Warm-start
+            'dc_warmstart': dc_cfg.get('dc_warmstart', False),
+            'dc_warmstart_alpha': dc_cfg.get('dc_warmstart_alpha', 0.3),
         }
         
         # Handle end_step: None means until end (use infinity for comparison)
@@ -1526,6 +1600,20 @@ def main():
         print(f"     Physical: fwhm={dc_config['fwhm_mm']}mm, dose={dc_config['dose_alpha']}, "
               f"angles={dc_config['num_angles']}, rebin={dc_config['rebin_factor']}, "
               f"rebin_radial={dc_config['rebin_radial_factor']}")
+        print(f"               recon_spacing={dc_config['target_recon_spacing_mm']}mm, "
+              f"rebin_reduce={dc_config['rebin_reduce']}, "
+              f"sum_scale_correction={dc_config['sum_scale_correction']}")
+        # Print advanced DC options if non-default
+        if dc_config['dc_psf_schedule'] != 'constant':
+            print(f"     PSF schedule: {dc_config['dc_psf_schedule']}, "
+                  f"switch@{dc_config['dc_psf_switch_frac']*100:.0f}%")
+        if dc_config['dc_optimizer'] != 'gd':
+            print(f"     Optimizer: {dc_config['dc_optimizer']}")
+        if dc_config['dc_warmstart']:
+            print(f"     Warm-start: alpha={dc_config['dc_warmstart_alpha']}")
+        if dc_config['inner_steps_schedule'] != 'constant':
+            print(f"     Inner steps: {dc_config['inner_steps_schedule']} "
+                  f"{dc_config['inner_steps_min']}→{dc_config['num_inner_steps']}")
     
     
     # =========================================================================
@@ -1660,6 +1748,10 @@ def _run_image_mode(args, config, sampler, out_dir, device, expected_cond_channe
                 rebin_factor=dc_config['rebin_factor'],
                 rebin_radial_factor=dc_config['rebin_radial_factor'],
                 background_beta=dc_config['background_beta'],
+                target_recon_spacing_mm=dc_config['target_recon_spacing_mm'],
+                return_native_grid=dc_config['return_native_grid'],
+                rebin_reduce=dc_config['rebin_reduce'],
+                sum_scale_correction=dc_config['sum_scale_correction'],
                 apply_psf=(dc_config['fwhm_mm'] > 0),
                 return_sinogram=True
             )
@@ -1874,6 +1966,10 @@ def _run_image_mode(args, config, sampler, out_dir, device, expected_cond_channe
             'rebin_factor': dc_config.get('rebin_factor'),
             'rebin_radial_factor': dc_config.get('rebin_radial_factor'),
             'background_beta': dc_config.get('background_beta'),
+            'target_recon_spacing_mm': dc_config.get('target_recon_spacing_mm'),
+            'return_native_grid': dc_config.get('return_native_grid'),
+            'rebin_reduce': dc_config.get('rebin_reduce'),
+            'sum_scale_correction': dc_config.get('sum_scale_correction'),
             # PET normalization parameters
             'use_arcsinh_norm': dc_config.get('use_arcsinh_norm'),
             'pet_max_mbqml': dc_config.get('pet_max_mbqml'),
@@ -1933,6 +2029,7 @@ def _run_case_mode(args, config, sampler, out_dir, device, expected_cond_channel
     dc_simulator = None
     dc_meta = None
     _dc_initialized = False
+    _dc_shape_logged = False
     
     if dc_enabled and dc_config is not None:
         from utils.physical_pet_simulation import PhysicalPETSimulator, PhysicalDegradationMeta
@@ -1996,8 +2093,15 @@ def _run_case_mode(args, config, sampler, out_dir, device, expected_cond_channel
                 print(f"  First slice shape: PET={first_slice['pet'].shape}, CT={first_slice['ct'].shape}")
                 print(f"  PET range: [{first_slice['pet'].min():.4f}, {first_slice['pet'].max():.4f}]")
         
+        # Create batch stream writer for memory-efficient slice storage
+        from utils.case_stream_writer import create_stream_writer
+        stream_writer = create_stream_writer(
+            case_dir=case_dir,
+            writer_type='batch',
+            batch_size=10
+        )
+
         # Process slices for this case
-        case_slice_data = []
         case_slice_metrics = []
         
         for slice_idx, slice_info in enumerate(tqdm(slices, desc=f"Case {case_id}", leave=False)):
@@ -2061,12 +2165,25 @@ def _run_case_mode(args, config, sampler, out_dir, device, expected_cond_channel
                     rebin_factor=dc_config['rebin_factor'],
                     rebin_radial_factor=dc_config['rebin_radial_factor'],
                     background_beta=dc_config['background_beta'],
+                    target_recon_spacing_mm=dc_config['target_recon_spacing_mm'],
+                    return_native_grid=dc_config['return_native_grid'],
+                    rebin_reduce=dc_config['rebin_reduce'],
+                    sum_scale_correction=dc_config['sum_scale_correction'],
                     apply_psf=(dc_config['fwhm_mm'] > 0),
                     return_sinogram=True
                 )
                 
                 # Convert LR PET back to model space for conditioning
                 lr_pet_for_dc_model = physical_to_model(lr_pet_for_dc)
+
+                if not _dc_shape_logged:
+                    print(
+                        f"[DC-LR] return_native_grid={dc_config.get('return_native_grid', False)}, "
+                        f"target_recon_spacing_mm={dc_config.get('target_recon_spacing_mm')}, "
+                        f"meta.recon_size={dc_meta.recon_size}, meta.recon_spacing_mm={dc_meta.recon_spacing_mm:.4f}, "
+                        f"lr_model_shape={tuple(lr_pet_for_dc_model.shape)}"
+                    )
+                    _dc_shape_logged = True
                 
                 if dc_forward_model is None:
                     dc_forward_model = PhysicalPETForwardModel(dc_meta, device=device)
@@ -2132,7 +2249,7 @@ def _run_case_mode(args, config, sampler, out_dir, device, expected_cond_channel
             case_slice_metrics.append(metrics)
             all_slice_metrics.append(metrics)
             
-            # Collect slice data for saving
+            # Stream write slice data with metrics
             slice_output = {
                 'ct_in_pet_space': ct_in_pet_space.cpu(),
                 'gt_pet': pet.cpu(),
@@ -2142,13 +2259,13 @@ def _run_case_mode(args, config, sampler, out_dir, device, expected_cond_channel
             if lr is not None:
                 slice_output['lr'] = lr.cpu()
                 slice_output['lr_up'] = lr_up.cpu()
-            case_slice_data.append(slice_output)
+            stream_writer.write_slice(slice_output, metrics=metrics)
         
-        # Save case outputs
-        save_case_outputs(case_dir, case_slice_data, case_slice_metrics, save_npy=True)
+        # Finalize stream writer (flush remaining buffered slices)
+        stream_writer.finalize()
         
-        # Create case visualization (batched into multiple images)
-        create_case_visualization(case_dir, case_slice_data, slices_per_image=10)
+        # Skip per-case visualization to keep memory minimal
+        # Visualization can be regenerated from saved images if needed
         
         # Calculate case-level metrics
         if case_slice_metrics:
@@ -2263,6 +2380,10 @@ def _run_case_mode(args, config, sampler, out_dir, device, expected_cond_channel
             'rebin_factor': dc_config.get('rebin_factor'),
             'rebin_radial_factor': dc_config.get('rebin_radial_factor'),
             'background_beta': dc_config.get('background_beta'),
+            'target_recon_spacing_mm': dc_config.get('target_recon_spacing_mm'),
+            'return_native_grid': dc_config.get('return_native_grid'),
+            'rebin_reduce': dc_config.get('rebin_reduce'),
+            'sum_scale_correction': dc_config.get('sum_scale_correction'),
             # PET normalization parameters
             'use_arcsinh_norm': dc_config.get('use_arcsinh_norm'),
             'pet_max_mbqml': dc_config.get('pet_max_mbqml'),

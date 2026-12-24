@@ -66,6 +66,8 @@ DEFAULT_HR_SIZE = 256           # High-resolution grid size
 DEFAULT_FWHM_MM = 4.0           # Typical PET scanner resolution FWHM
 DEFAULT_DOSE_ALPHA = 1.0        # Full dose (1.0 = 100%)
 DEFAULT_REBIN_FACTOR = 1        # No rebinning
+DEFAULT_REBIN_REDUCE = 'mean'   # Rebin block reduction: 'mean' or 'sum'
+DEFAULT_SUM_SCALE_CORRECTION = True  # Re-normalize sum-rebinned sinogram scale
 DEFAULT_BACKGROUND_BETA = 0.0   # No background
 DEFAULT_NUM_ANGLES = 180        # Number of projection angles
 DEFAULT_SCALE_COUNTS = 1e6      # Counts scaling for Poisson simulation
@@ -115,6 +117,12 @@ class PhysicalDegradationMeta:
     num_bins: int
     num_bins_rebinned: int
     scale_counts: float
+    recon_spacing_mm: Optional[float] = None
+    recon_size: Optional[int] = None
+    target_recon_spacing_mm: Optional[float] = None
+    rebin_reduce: str = DEFAULT_REBIN_REDUCE
+    sum_scale_correction: bool = DEFAULT_SUM_SCALE_CORRECTION
+    rebin_scale_factor: float = 1.0
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -294,22 +302,26 @@ class PhysicalPETProjector(nn.Module):
             self.psf_padding = 0
     
     def _setup_astra_geometry(self):
-        """Setup ASTRA volume and projection geometries."""
+        """Setup ASTRA volume and projection geometries.
+
+        NOTE: We use unit-pixel volume geometry (pixel_size=1.0) instead of
+        physical extents due to a bug in astra-toolbox 2.3.1 on aarch64 where
+        non-integer window extents > ~407 cause VolumeGeometry2D initialization
+        failure (m_fWindowArea error). For parallel beam geometry, using
+        unit-pixel volume with unit detector spacing is mathematically equivalent
+        since forward and back projections scale consistently.
+        """
         
-        
-        # Volume geometry: image_size x image_size
-        # Use physical extents so pixel size = spacing_mm
-        half_fov = self.fov_mm / 2.0
+        # Volume geometry: image_size x image_size with unit pixels
+        # Default window: [-N/2, N/2] so pixel_size = 1.0
         self._vol_geom = astra.create_vol_geom(
-            self.image_size, self.image_size,
-            -half_fov, half_fov,  # min_x, max_x
-            -half_fov, half_fov   # min_y, max_y
+            self.image_size, self.image_size
         )
         
-        # Projection geometry: parallel beam
-        # det_spacing = pixel size in mm (so detector covers FOV properly)
-        # det_count = num_bins (= ceil(image_size * sqrt(2)) for full coverage)
-        det_spacing = self.spacing_mm
+        # Projection geometry: parallel beam with unit detector spacing
+        # Since pixel_size = 1.0, detector spacing should also be 1.0
+        # to maintain the correct pixel-to-detector correspondence
+        det_spacing = 1.0
         angles_full = np.linspace(0, np.pi, self.num_angles, endpoint=False)
         
         self._proj_geom_full = astra.create_proj_geom(
@@ -471,9 +483,9 @@ class PhysicalPETProjector(nn.Module):
         else:
             angles_np = np.linspace(0, np.pi, num_angles_in, endpoint=False)
         
-        # Detector spacing: scale by ratio of bins
-        # If radial rebinning was applied, each new bin covers more physical space
-        det_spacing = self.spacing_mm * (self.num_bins / num_bins_in)
+        # Detector spacing: scale by ratio of bins (unit-pixel basis)
+        # If radial rebinning was applied, each new bin covers more pixels
+        det_spacing = 1.0 * (self.num_bins / num_bins_in)
         
         return astra.create_proj_geom('parallel', det_spacing, num_bins_in, angles_np)
     
@@ -603,13 +615,26 @@ class PhysicalPETProjector(nn.Module):
         # Create matching projection geometry for this sinogram shape
         proj_geom = self._make_proj_geom_for_sinogram(num_angles_in, num_bins_in)
         
-        # Create volume geometry for target size 
-        half_fov = self.fov_mm / 2.0
+        # Create volume geometry for target size while preserving original FOV extents.
+        #
+        # IMPORTANT:
+        # - self._vol_geom uses default extents [-image_size/2, image_size/2] in unit coordinates.
+        # - If target_size changes (e.g., 400 -> 102) and we call create_vol_geom(target_size, target_size)
+        #   without explicit extents, ASTRA shrinks the world window to [-target_size/2, target_size/2].
+        # - That effectively reconstructs only the center part of the original FOV, which looks like
+        #   zoom/crop after upsampling back to HR.
+        #
+        # To keep a consistent physical FOV, we fix world extents to the original projector window
+        # regardless of output resolution.
         if target_size != self.image_size:
+            half_extent = float(self.image_size) / 2.0
             vol_geom = astra.create_vol_geom(
-                target_size, target_size,
-                -half_fov, half_fov,
-                -half_fov, half_fov
+                int(target_size),
+                int(target_size),
+                -half_extent,
+                half_extent,
+                -half_extent,
+                half_extent,
             )
         else:
             vol_geom = self._vol_geom
@@ -788,10 +813,14 @@ class PhysicalPETSimulator(nn.Module):
         dose_alpha: float = DEFAULT_DOSE_ALPHA,
         rebin_factor: int = DEFAULT_REBIN_FACTOR,
         rebin_radial_factor: int = DEFAULT_REBIN_FACTOR,
+        rebin_reduce: str = DEFAULT_REBIN_REDUCE,
+        sum_scale_correction: bool = DEFAULT_SUM_SCALE_CORRECTION,
         background_beta: float = DEFAULT_BACKGROUND_BETA,
         apply_psf: bool = True,
         return_sinogram: bool = True,
-        downsample_lr: bool = False
+        downsample_lr: bool = False,
+        target_recon_spacing_mm: Optional[float] = None,
+        return_native_grid: bool = False
     ) -> Tuple[torch.Tensor, torch.Tensor, PhysicalDegradationMeta]:
         """
         Simulate complete PET degradation with physical parameters.
@@ -812,10 +841,17 @@ class PhysicalPETSimulator(nn.Module):
             dose_alpha: Dose scaling (1.0 = full dose, 0.1 = 10% dose)
             rebin_factor: Angular rebinning factor (1 = no rebinning)
             rebin_radial_factor: Radial rebinning factor (1 = no rebinning)
+            rebin_reduce: Reduction in rebin blocks, one of {'mean', 'sum'}
+            sum_scale_correction: If True and rebin_reduce='sum', divide noisy
+                sinogram by total rebin gain to prevent brightness drift.
             background_beta: Background fraction (0 = no background)
             apply_psf: Whether to apply PSF blur
             return_sinogram: Whether to return sinogram
             downsample_lr: Whether to downsample to LR grid
+            target_recon_spacing_mm: Target reconstructed image spacing in mm/pixel.
+                If provided, reconstruction grid size is computed from FOV.
+            return_native_grid: If True, return reconstructed image on native
+                reconstruction grid. If False, preserve legacy behavior.
         
         Returns:
             y_obs: Observed sinogram (if return_sinogram=True) or degraded image
@@ -827,8 +863,16 @@ class PhysicalPETSimulator(nn.Module):
         x = self._ensure_4d(x_hr)
         batch_size = x.shape[0]
         
-        # Determine actual LR size
-        actual_lr_size = self.lr_size if downsample_lr else self.hr_size
+        # Determine reconstruction grid size from target spacing (if provided)
+        recon_spacing_mm = None
+        if target_recon_spacing_mm is not None:
+            recon_spacing_mm = float(target_recon_spacing_mm)
+            if recon_spacing_mm <= 0:
+                raise ValueError(f"target_recon_spacing_mm must be > 0, got {recon_spacing_mm}")
+            actual_lr_size = max(1, int(round(self.fov_mm / recon_spacing_mm)))
+        else:
+            actual_lr_size = self.lr_size if downsample_lr else self.hr_size
+            recon_spacing_mm = compute_spacing_mm(self.fov_mm, actual_lr_size)
         
         # Step 1: Apply PSF in HR domain (before any resolution change)
         if apply_psf and self.fwhm_mm > 0:
@@ -854,16 +898,18 @@ class PhysicalPETSimulator(nn.Module):
         # Or manually rebin after projection
         sinogram_full = projector.forward_project(x_lr_grid, apply_psf=False, apply_rebin=False)
         
+        rebin_reduce = str(rebin_reduce).lower()
+        if rebin_reduce not in ('mean', 'sum'):
+            raise ValueError(f"rebin_reduce must be 'mean' or 'sum', got {rebin_reduce}")
+
         # Step 4 & 5: Angular and radial rebinning
         if rebin_factor > 1:
-            # Angular rebin: average adjacent angles
-            sinogram = self._angular_rebin(sinogram_full, rebin_factor)
+            sinogram = self._angular_rebin(sinogram_full, rebin_factor, reduce=rebin_reduce)
         else:
             sinogram = sinogram_full
         
         if rebin_radial_factor > 1:
-            # Radial rebin: pool along detector dimension
-            sinogram = F.avg_pool1d(sinogram, rebin_radial_factor)
+            sinogram = self._radial_rebin(sinogram, rebin_radial_factor, reduce=rebin_reduce)
         
         # Step 6: Add background
         if background_beta > 0:
@@ -879,27 +925,29 @@ class PhysicalPETSimulator(nn.Module):
             sinogram_with_bg, dose_alpha
         )
         
+        # Optional scale correction for sum-rebin mode
+        rebin_scale_factor = 1.0
+        if rebin_reduce == 'sum':
+            rebin_scale_factor = float(max(1, rebin_factor) * max(1, rebin_radial_factor))
+            if sum_scale_correction and rebin_scale_factor > 1.0:
+                y_obs = y_obs / rebin_scale_factor
+
         # Step 8: FBP to get degraded image
-        # Need to create projector for rebinned sinogram
-        if rebin_factor > 1 or rebin_radial_factor > 1:
-            # Create temporary projector for reconstruction
-            temp_projector = PhysicalPETProjector(
-                fov_mm=self.fov_mm,
-                image_size=actual_lr_size,
-                num_angles=num_angles_rebinned,
-                num_bins=sinogram.shape[-1],
-                fwhm_mm=0,  # No PSF in back projection
-                device=self.device
-            ).to(x_hr.device)
-            x_recon = temp_projector.fbp(y_obs, target_size=actual_lr_size)
-        else:
-            x_recon = projector.fbp(y_obs, target_size=actual_lr_size)
+        # IMPORTANT: Use the SAME projector that generated the sinogram so
+        # rebinned detector spacing is interpreted consistently in backprojection.
+        x_recon = projector.fbp(y_obs, target_size=actual_lr_size)
         
         # Ensure non-negative
         x_recon = torch.clamp(x_recon, min=0)
         
-        # Step 9: Upsample back to HR if needed
-        if downsample_lr and self.lr_size < self.hr_size:
+        # Step 9: Optional upsample back to HR for compatibility
+        should_upsample_to_hr = (not return_native_grid) and (
+            actual_lr_size != self.hr_size and (
+                (downsample_lr and self.lr_size < self.hr_size) or (target_recon_spacing_mm is not None)
+            )
+        )
+
+        if should_upsample_to_hr:
             x_lr = F.interpolate(
                 x_recon.unsqueeze(1) if x_recon.dim() == 3 else x_recon.unsqueeze(0).unsqueeze(0),
                 size=(self.hr_size, self.hr_size),
@@ -933,7 +981,13 @@ class PhysicalPETSimulator(nn.Module):
             num_angles_rebinned=num_angles_rebinned,
             num_bins=num_bins_used,
             num_bins_rebinned=num_bins_rebinned,
-            scale_counts=self.scale_counts
+            scale_counts=self.scale_counts,
+            recon_spacing_mm=recon_spacing_mm,
+            recon_size=actual_lr_size,
+            target_recon_spacing_mm=target_recon_spacing_mm,
+            rebin_reduce=rebin_reduce,
+            sum_scale_correction=bool(sum_scale_correction),
+            rebin_scale_factor=float(rebin_scale_factor)
         )
         
         if return_sinogram:
@@ -941,8 +995,8 @@ class PhysicalPETSimulator(nn.Module):
         else:
             return x_lr, x_lr, meta
     
-    def _angular_rebin(self, sinogram: torch.Tensor, factor: int) -> torch.Tensor:
-        """Rebin sinogram by averaging adjacent angles."""
+    def _angular_rebin(self, sinogram: torch.Tensor, factor: int, reduce: str = 'mean') -> torch.Tensor:
+        """Rebin sinogram across views using block reduction."""
         if factor <= 1:
             return sinogram
         
@@ -957,9 +1011,25 @@ class PhysicalPETSimulator(nn.Module):
         # Truncate to be divisible by factor
         sinogram_truncated = sinogram[:, :num_angles_out * factor, :]
         sinogram_reshaped = sinogram_truncated.view(batch_size, num_angles_out, factor, num_bins)
-        sinogram_rebinned = sinogram_reshaped.mean(dim=2)
+        if reduce == 'sum':
+            sinogram_rebinned = sinogram_reshaped.sum(dim=2)
+        else:
+            sinogram_rebinned = sinogram_reshaped.mean(dim=2)
         
         return sinogram_rebinned
+
+    def _radial_rebin(self, sinogram: torch.Tensor, factor: int, reduce: str = 'mean') -> torch.Tensor:
+        """Rebin sinogram across detector bins using block reduction."""
+        if factor <= 1:
+            return sinogram
+
+        batch_size, num_angles, num_bins = sinogram.shape
+        num_bins_out = num_bins // factor
+        sinogram_truncated = sinogram[:, :, :num_bins_out * factor]
+        sinogram_reshaped = sinogram_truncated.view(batch_size, num_angles, num_bins_out, factor)
+        if reduce == 'sum':
+            return sinogram_reshaped.sum(dim=3)
+        return sinogram_reshaped.mean(dim=3)
     
     def _apply_poisson_noise(
         self,
@@ -1045,7 +1115,11 @@ def degrade_pet(
     dose_alpha: float = DEFAULT_DOSE_ALPHA,
     rebin_factor: int = DEFAULT_REBIN_FACTOR,
     rebin_radial_factor: int = 1,
+    rebin_reduce: str = DEFAULT_REBIN_REDUCE,
+    sum_scale_correction: bool = DEFAULT_SUM_SCALE_CORRECTION,
     background_beta: float = DEFAULT_BACKGROUND_BETA,
+    target_recon_spacing_mm: Optional[float] = None,
+    return_native_grid: bool = False,
     num_angles: int = DEFAULT_NUM_ANGLES,
     scale_counts: float = DEFAULT_SCALE_COUNTS,
     return_sinogram: bool = True,
@@ -1066,7 +1140,14 @@ def degrade_pet(
         dose_alpha: Dose scaling (1.0 = full, 0.1 = 10%)
         rebin_factor: Angular rebinning factor
         rebin_radial_factor: Radial rebinning factor
+        rebin_reduce: Reduction in rebin blocks, one of {'mean', 'sum'}
+        sum_scale_correction: If True and rebin_reduce='sum', divide noisy
+            sinogram by rebin gain to avoid brightness drift.
         background_beta: Background fraction
+        target_recon_spacing_mm: Target reconstructed image spacing in mm/pixel.
+            If provided, overrides spacing implied by lr_size/downsample path.
+        return_native_grid: If True, return native reconstructed grid instead
+            of upsampling to HR.
         num_angles: Number of projection angles
         scale_counts: Counts scaling for Poisson
         return_sinogram: If True, return sinogram; else return None
@@ -1113,7 +1194,11 @@ def degrade_pet(
         dose_alpha=dose_alpha,
         rebin_factor=rebin_factor,
         rebin_radial_factor=rebin_radial_factor,
+        rebin_reduce=rebin_reduce,
+        sum_scale_correction=sum_scale_correction,
         background_beta=background_beta,
+        target_recon_spacing_mm=target_recon_spacing_mm,
+        return_native_grid=return_native_grid,
         apply_psf=(fwhm_mm > 0),
         return_sinogram=return_sinogram,
         downsample_lr=(lr_size != hr_size)
