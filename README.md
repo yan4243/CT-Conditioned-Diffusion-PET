@@ -1,4 +1,4 @@
-# PET-CDM
+# CT-Conditioned Diffusion for PET Super-Resolution
 
 Official implementation of CT-conditioned diffusion with physics-constrained
 sampling for PET super-resolution (MICCAI 2026). The model learns a
@@ -8,22 +8,22 @@ projection-domain data consistency to DDIM samples.
 
 ## Pretrained weights
 
-Download [pet-cdm-miccai2026-ema.pth](https://github.com/yan4243/CT-Conditioned-Diffusion-PET/releases/download/v1.0.0/pet-cdm-miccai2026-ema.pth)
-and its [SHA-256 checksum](https://github.com/yan4243/CT-Conditioned-Diffusion-PET/releases/download/v1.0.0/pet-cdm-miccai2026-ema.pth.sha256).
+Download [ct-conditioned-pet-sr-miccai2026-ema.pth](https://github.com/yan4243/CT-Conditioned-Diffusion-PET/releases/download/v1.0.1/ct-conditioned-pet-sr-miccai2026-ema.pth)
+and its [SHA-256 checksum](https://github.com/yan4243/CT-Conditioned-Diffusion-PET/releases/download/v1.0.1/ct-conditioned-pet-sr-miccai2026-ema.pth.sha256).
 This is the epoch-25 EMA prior used for the standard and OOD MICCAI inference
 runs. It contains model tensors and the epoch number.
 
 ```bash
 mkdir -p checkpoints
-gh release download v1.0.0 --repo yan4243/CT-Conditioned-Diffusion-PET --dir checkpoints
-(cd checkpoints && shasum -a 256 -c pet-cdm-miccai2026-ema.pth.sha256)
+gh release download v1.0.1 --repo yan4243/CT-Conditioned-Diffusion-PET --dir checkpoints
+(cd checkpoints && shasum -a 256 -c ct-conditioned-pet-sr-miccai2026-ema.pth.sha256)
 ```
 
 ## Installation
 
 ```bash
-conda create -n pet-cdm python=3.10
-conda activate pet-cdm
+conda create -n ct-conditioned-pet-sr python=3.10
+conda activate ct-conditioned-pet-sr
 pip install -r requirements.txt
 ```
 
@@ -32,7 +32,7 @@ GPU. Check that both libraries see the GPU before running inference. See
 [the DICOM data and pairing format](DATASET.md) to prepare input manifests.
 
 [Two verified paper slices](examples/miccai-lesion-slices/) are available with
-runnable PET/CT inputs and the archived PET-CDM predictions.
+runnable PET/CT inputs and the archived predictions labeled “Ours” in the paper.
 
 ## Inference
 
@@ -42,14 +42,14 @@ both archived configurations with the released prior.
 ```bash
 export PET_DATA_ROOT=/path/to/dicom
 export PET_LIST_PATH=/path/to/paired_manifests
-bash scripts/infer_all.sh checkpoints/pet-cdm-miccai2026-ema.pth outputs 0
+bash scripts/infer_all.sh checkpoints/ct-conditioned-pet-sr-miccai2026-ema.pth outputs 0
 ```
 
 To check one slice and one setting before processing an entire split:
 
 ```bash
 python infer.py --config configs/train.yaml \
-  --checkpoint checkpoints/pet-cdm-miccai2026-ema.pth \
+  --checkpoint checkpoints/ct-conditioned-pet-sr-miccai2026-ema.pth \
   --model_type crossattn --cond ct+lrpet --sampler ddim --ddim_steps 50 \
   --seed 42 --phase test --unit case --num_cases 1 --max_slices_per_case 1 \
   --gpu 0 --dc_config configs/infer_8mm.yaml --out_dir outputs/smoke

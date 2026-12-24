@@ -2,10 +2,10 @@
 
 These two axial PET/CT pairs are the first and second rows of the MICCAI
 lesion-level comparison figure. Each example includes the public PET and CT
-DICOM inputs and the original archived PET-CDM prediction on the 400 × 400 PET
+DICOM inputs and the archived prediction labeled “Ours” on the 400 × 400 PET
 grid. The preview uses a common display window of 0–20 kBq/mL.
 
-![Two paper slices showing public high-resolution PET and archived PET-CDM predictions](preview.png)
+![Two paper slices showing public high-resolution PET and archived predictions from our method](preview.png)
 
 | Figure row | Axial index in sorted PET series (0-based) | Original inference slice key | Example |
 |---|---:|---:|---|
@@ -13,9 +13,8 @@ grid. The preview uses a common display window of 0–20 kBq/mL.
 | Lesion 2 | 211 | 212 | `PETCT_demo02` |
 
 Both rows were identified by matching the rendered GT and Ours panels to the
-archived figure montage. The public PET pixels were compared after PET-CDM
-normalization, and the paired public CT was compared after alignment to the PET
-grid. Maximum absolute differences from the inference archive were
+archived figure montage. The public PET pixels were compared after normalization, and the paired public CT was compared after alignment to
+the PET grid. Maximum absolute differences from the inference archive were
 `1.65e-5` and `1.00e-5` for PET, and `7.59e-6` and `1.94e-5` for aligned CT.
 The archived `pred_pet` arrays were exported without changing their values.
 See [provenance.json](provenance.json) for the source DICOM links, comparison
@@ -28,7 +27,7 @@ From the repository root, after installing dependencies and
 
 ```bash
 python infer.py --config configs/train.yaml \
-  --checkpoint checkpoints/pet-cdm-miccai2026-ema.pth \
+  --checkpoint checkpoints/ct-conditioned-pet-sr-miccai2026-ema.pth \
   --model_type crossattn --cond ct+lrpet --sampler ddim --ddim_steps 50 \
   --seed 42 --phase test --unit case --gpu 0 \
   --dc_config configs/infer_8mm.yaml \
