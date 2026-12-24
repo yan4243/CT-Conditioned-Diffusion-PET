@@ -76,3 +76,11 @@ and scoring protocol for a numerical comparison with that table.
 Set `data.data_path` and `data.list_path` in `configs/train.yaml` and run
 `bash scripts/train.sh`, or `sbatch scripts/train_slurm.sh` for four GPUs.
 The released checkpoint is intended for inference.
+
+## License
+
+The original implementation, documentation, and released EMA checkpoint are
+available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+
+The public TCIA DICOM inputs in the [slice examples](examples/miccai-lesion-slices/)
+are provided under their dataset license, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
